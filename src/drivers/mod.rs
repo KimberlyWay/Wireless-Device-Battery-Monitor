@@ -26,6 +26,7 @@ pub mod aula;
 pub mod aula_hero;
 pub mod aula_hub;
 pub mod aula_mouse;
+pub mod waizowl_ogm;
 pub mod barracuda_chroma;
 pub mod barracuda_x;
 pub mod beitong;
