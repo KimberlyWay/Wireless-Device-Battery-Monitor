@@ -9186,6 +9186,13 @@ impl App {
     /// receiver is remembered for quick checks.
     fn merge(&mut self, mut fresh: Vec<DeviceStatus>) {
         for s in &mut fresh {
+            if s.asleep && s.percent < 0 && s.hw.is_some_and(|(v, p)| batteryhub::drivers::waizowl_ogm::sleeps_without_level(v, p)) {
+                if let Some(prev) = self.devices.get(&s.key).map(|t| &t.status).filter(|prev| prev.percent >= 0) {
+                    (s.percent, s.measured_at) = (prev.percent, prev.measured_at);
+                } else if let Some(pt) = self.history.latest(&s.key) {
+                    (s.percent, s.measured_at) = (i32::from(pt.level), Some(pt.t));
+                }
+            }
             if s.connected && s.percent < 0 && s.hw.is_some_and(|(v, p)| batteryhub::drivers::rapoo::is_live_listener(v, p) || batteryhub::drivers::mchose_x9::shows_saved_level(v, p)) {
                 if let Some(prev) = self.devices.get(&s.key).map(|t| &t.status).filter(|prev| prev.percent >= 0) {
                     s.percent = prev.percent;
@@ -18205,6 +18212,26 @@ mod tests {
         app.merge(vec![initial]);
         let tracked = app.devices.get(key).unwrap();
         assert_eq!((tracked.status.percent, tracked.status.awaiting_report, tracked.status.measured_at), (84, false, Some(120)));
+    }
+
+    #[test]
+    fn a_mouse_that_sleeps_without_a_level_keeps_its_last_one() {
+        let mut app = App { forgot_at: batteryhub::history::now_secs(), ..Default::default() };
+        let key = "waizowl_ogm:1915:0728";
+        app.history.record(key, 100, 90, false, false, 960);
+        let base = DeviceStatus { key: key.into(), kind: DeviceKind::Mouse, hw: Some((0x1915, 0x0728)), grace_sec: 1800, ..Default::default() };
+        let sleeping = DeviceStatus { asleep: true, ..base.clone() };
+        let shown = |app: &App| {
+            let s = &app.devices[key].status;
+            (s.percent, s.asleep, s.awaiting_report, s.measured_at)
+        };
+        // Asleep when the program starts: the level from the history.
+        app.merge(vec![sleeping.clone()]);
+        assert_eq!(shown(&app), (90, true, false, Some(100)));
+        app.merge(vec![DeviceStatus { percent: 89, measured_at: Some(200), ..base }]);
+        assert_eq!(shown(&app), (89, false, false, Some(200)));
+        app.merge(vec![sleeping]);
+        assert_eq!(shown(&app), (89, true, false, Some(200)));
     }
 
     #[test]

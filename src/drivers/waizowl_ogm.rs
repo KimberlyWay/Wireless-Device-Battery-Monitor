@@ -20,9 +20,10 @@
 //! receiver's reply that names the model there also says whether the mouse is awake.
 //!
 //! Byte 5 is 0 on the receiver and 1 on the cable; it is taken as the charging flag (seen on the
-//! cable only, not separated yet from "charged": the mouse read 100 on the cable). The receiver
-//! answers from its cache, so a sleeping mouse still gives its last level; the card dims it after
-//! `grace_sec`.
+//! cable only, not separated yet from "charged": the mouse read 100 on the cable).
+//!
+//! While the mouse sleeps the receiver gives no level at all, but still says that it sleeps (seen
+//! on an OGM PRO V2). So it is asked that first, and a sleeping mouse keeps its last level.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::drivers::openmouse::{RealHidIo, bytech, waizowl};
 use crate::hid::HidDev;
@@ -79,6 +80,19 @@ fn read(d: &HidDev, cmd: &[u8; 4]) -> Option<(i32, bool)> {
     None
 }
 
+/// The receiver gives no level while its mouse sleeps: the app shows the last one it had.
+pub fn sleeps_without_level(vid: u16, pid: u16) -> bool {
+    (vid, pid) == waizowl::RECEIVER
+}
+
+fn status(base: DeviceStatus, level: Option<(i32, bool)>, asleep: bool) -> DeviceStatus {
+    match level {
+        Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
+        None if asleep => DeviceStatus { asleep: true, ..base },
+        None => DeviceStatus { connected: false, ..base },
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
     for m in &MODES {
         if ctx.is_claimed(m.vid, m.pid) {
@@ -98,16 +112,12 @@ pub fn poll(ctx: &mut PollContext) {
         // The page changes settings through a handle of its own: one exchange at a time.
         let Some(_guard) = bytech::lock((m.vid, m.pid)) else { continue };
         let dev = HidDev::open(c);
-        let mut s = match dev.as_ref().and_then(|d| read(d, &m.cmd)) {
-            Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
-            None => DeviceStatus { connected: false, ..base },
-        };
-        if let Some(d) = dev.as_ref().filter(|_| s.connected) {
-            let io = RealHidIo(d);
-            if let Some(link) = waizowl::link(&io, (m.vid, m.pid)) {
-                s.asleep = !link.awake;
-                waizowl::attach(&mut s, c, &io, link);
-            }
+        let link = dev.as_ref().and_then(|d| waizowl::link(&RealHidIo(d), (m.vid, m.pid)));
+        let asleep = link.is_some_and(|l| !l.awake);
+        let level = dev.as_ref().filter(|_| !asleep).and_then(|d| read(d, &m.cmd));
+        let mut s = status(base, level, asleep);
+        if let (Some(d), Some(link)) = (dev.as_ref().filter(|_| s.connected), link) {
+            waizowl::attach(&mut s, c, &RealHidIo(d), link);
         }
         ctx.add(s, m.vid, m.pid);
     }
@@ -126,6 +136,17 @@ mod tests {
         assert_eq!((sum + u32::from(r[64])) % 256, 0xA1);
         // Measured on the mouse: 41 00 81 01 -> checksum 0xDE.
         assert_eq!(r[64], 0xDE);
+    }
+
+    #[test]
+    fn a_sleeping_mouse_is_not_a_missing_one() {
+        let base = || DeviceStatus { grace_sec: 1800, ..Default::default() };
+        let s = status(base(), None, true);
+        assert!(s.connected && s.asleep && s.percent == -1);
+        let s = status(base(), None, false);
+        assert!(!s.connected && !s.asleep);
+        let s = status(base(), Some((89, false)), false);
+        assert!(s.has_live_state() && s.percent == 89);
     }
 
     #[test]
