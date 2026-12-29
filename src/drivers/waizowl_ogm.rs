@@ -23,7 +23,8 @@
 //! cable only, not separated yet from "charged": the mouse read 100 on the cable).
 //!
 //! The mouse sends the same reply by itself when one of its buttons changes the DPI level (byte 8, its
-//! place) or the polling rate (byte 9, as in the settings). [`listen`] waits for that and writes nothing.
+//! place) or the polling rate (byte 9, as in the settings). The receiver sends its status by itself when
+//! the mouse falls asleep, is switched off or comes back. [`listen`] waits for both and writes nothing.
 //!
 //! While the mouse sleeps the receiver gives no level at all, but still says that it sleeps (seen
 //! on an OGM PRO V2). So it is asked that first, and a sleeping mouse keeps its last level.
@@ -44,7 +45,8 @@ static CHANGED: Mutex<Option<Notify>> = Mutex::new(None);
 /// Collections with a listener, and when their mouse was last read.
 static LISTENERS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
-/// Registers what to call, with the ids of its connection, when a mouse was changed with its own buttons.
+/// Registers what to call, with the ids of its connection, when a mouse was changed with its own
+/// buttons, fell asleep or woke up.
 pub fn on_change(f: impl Fn((u16, u16)) + Send + Sync + 'static) {
     *CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
 }
@@ -89,21 +91,38 @@ fn chosen(r: &[u8], cmd: &[u8; 4]) -> Option<[u8; 2]> {
     decode(r, cmd).filter(|_| waizowl::intact(r)).map(|_| [r[8], r[9]])
 }
 
-/// Whether this report tells of a change. The first one may do so as well: what was before is not known.
-fn is_news(last: &mut Option<[u8; 2]>, r: &[u8], cmd: &[u8; 4]) -> bool {
-    chosen(r, cmd).is_some_and(|now| last.replace(now) != Some(now))
+/// What a listener heard last.
+#[derive(Default)]
+struct Heard {
+    chosen: Option<[u8; 2]>,
+    awake: Option<bool>,
+}
+
+impl Heard {
+    /// Whether this report tells of a change. The first one may do so as well: what was before is not
+    /// known. `cmd` is the request with the level: 41 on the receiver, whose own status starts with 01.
+    fn is_news(&mut self, r: &[u8], cmd: &[u8; 4]) -> bool {
+        if let Some(now) = chosen(r, cmd) {
+            return self.chosen.replace(now) != Some(now);
+        }
+        let status = cmd[0] == 0x41 && waizowl::intact(r) && r[..4] == [0x01, 0x00, 0x8C, 0x01];
+        status && {
+            let now = waizowl::awake(r);
+            self.awake.replace(now) != Some(now)
+        }
+    }
 }
 
 fn listen(c: &HidColl, cmd: [u8; 4]) {
     let wanted = || LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(path, seen)| *path == c.path && seen.elapsed() < LISTEN_STALE);
     if let Some(d) = HidDev::open_read_only(c) {
-        let (mut fails, mut last) = (0, None);
+        let (mut fails, mut heard) = (0, Heard::default());
         while fails < LISTEN_FAILS && wanted() {
             let started = Instant::now();
             match d.read(LISTEN_MS) {
                 Some(r) => {
                     fails = 0;
-                    if is_news(&mut last, &r, &cmd)
+                    if heard.is_news(&r, &cmd)
                         && let Some(f) = CHANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
                         f((c.vid, c.pid));
@@ -218,8 +237,8 @@ mod tests {
         let frame = |hex: &str| request(&hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<_>>())[1..].to_vec();
         // Heard on the mouse, nothing was asked: its rate button to 500 and 1000 Hz, its DPI button to
         // the second level.
-        let mut last = None;
-        let mut news = |hex: &str| is_news(&mut last, &frame(hex), &MODES[0].cmd);
+        let mut heard = Heard { awake: Some(true), ..Default::default() };
+        let mut news = |hex: &str| heard.is_news(&frame(hex), &MODES[0].cmd);
         assert!(news("41 00 8C 01 00 00 59 00 00 02 06"));
         assert!(news("41 00 8C 01 00 00 59 00 00 03 06"));
         assert!(news("41 00 8C 01 00 00 59 00 01 03 06"));
@@ -228,11 +247,28 @@ mod tests {
         assert!(!news("41 00 8C 01 00 00 58 00 01 03 06"));
         assert!(!news("01 00 8C 01 0A 15 19 28 07 06 01 F3 07"));
         assert!(!news("44 00 A5 01 60 03 07 01 90 01 90 01 20 03 20 03"));
-        assert_eq!(last, Some([1, 3]));
+        assert_eq!(heard.chosen, Some([1, 3]));
         let mut torn = frame("41 00 8C 01 00 00 59 00 02 03 06");
         torn[20] = 1;
-        assert!(!is_news(&mut last, &torn, &MODES[0].cmd), "its checksum is wrong");
+        assert!(!heard.is_news(&torn, &MODES[0].cmd), "its checksum is wrong");
         assert_eq!(chosen(&frame("01 00 8C 01 00 01 64 00 00 03 03"), &MODES[1].cmd), Some([0, 3]));
+    }
+
+    #[test]
+    fn falling_asleep_and_waking_up_are_heard() {
+        let frame = |hex: &str| request(&hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<_>>())[1..].to_vec();
+        let (awake, asleep) = (frame("01 00 8C 01 0A 15 19 28 07 06 01 F3 07"), frame("01 00 8C 01 02 15 19 28 07 06 01 F3 07"));
+        let mut heard = Heard::default();
+        let mut news = |r: &[u8]| heard.is_news(r, &MODES[0].cmd);
+        assert!(news(&awake), "the first one: it may have just woken up");
+        assert!(!news(&awake));
+        // Sent by the receiver on its own; the second one is the reply to our read.
+        assert!(news(&asleep) && !news(&asleep));
+        assert!(news(&awake) && !news(&awake));
+        // On the cable the same bytes begin the reply with the level.
+        let mut cable = Heard::default();
+        assert!(cable.is_news(&frame("01 00 8C 01 00 01 64 00 00 03 03"), &MODES[1].cmd));
+        assert_eq!(cable.awake, None);
     }
 
     #[test]

@@ -109,7 +109,7 @@ const WM_MOUSE_SETTING_DONE: u32 = WM_APP + 36;
 /// A background listener received the first reading or a level/charging change.
 const WM_RAPOO_PUSH: u32 = WM_APP + 35;
 const WM_OPEN_QUEUED_MENU: u32 = WM_APP + 46;
-/// A mouse was changed with its own buttons (vid and pid in WPARAM): read it now.
+/// A mouse was changed with its own buttons, fell asleep or woke up (vid and pid in WPARAM): read it now.
 const WM_MOUSE_CHANGED: u32 = WM_APP + 47;
 
 thread_local! {
@@ -964,7 +964,7 @@ struct App {
     poll_skipped: bool,
     /// Receivers / cables (vid, pid) whose device reported "off" in the last read.
     offline_hw: HashSet<(u16, u16)>,
-    /// Mice changed with their own buttons since their last read.
+    /// Mice that told of a change since their last read.
     changed_hw: HashSet<(u16, u16)>,
     /// An identified HS5 dongle can be shown before the headset's first battery report.
     offline_hs5: Option<DeviceStatus>,

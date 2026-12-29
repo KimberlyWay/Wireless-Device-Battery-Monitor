@@ -103,13 +103,18 @@ fn ask(io: &dyn HidIo, frame: &[u8], accept: impl Fn(&[u8]) -> bool) -> Option<V
     (0..3).find_map(|_| ask_matching(io, &request(frame), 300, 12, |r| intact(r) && accept(r)))
 }
 
+/// From the receiver's status.
+pub(crate) fn awake(r: &[u8]) -> bool {
+    r[4] & 8 != 0
+}
+
 /// The receiver knows both without asking the mouse; None for other hardware or no answer.
 pub(crate) fn link(io: &dyn HidIo, hw: (u16, u16)) -> Option<Link> {
     let way = Way::of(hw)?;
     let (awake, model) = match way {
         Way::Receiver => {
             let r = ask(io, &STATUS, |r| r[0] == STATUS[0] && r[2] == 0x8C && r[3] == 1)?;
-            (r[4] & 8 != 0, r[11..15].to_vec())
+            (awake(&r), r[11..15].to_vec())
         }
         Way::Cable => (true, ask(io, &VERSION, |r| r[0] == VERSION[0] && r[2] == 0x9A && r[3] == 0)?[4..8].to_vec()),
     };
