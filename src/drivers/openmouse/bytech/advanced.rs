@@ -5,10 +5,12 @@ pub const HW: (u16, u16) = (0x372e, 0x1026);
 
 // Dashboard and taskbar have separate HID handles. Protect the entire read/modify/read sequence.
 pub(crate) fn lock(hw: (u16, u16)) -> Option<Option<WaveSession>> {
-    if hw != HW {
-        return Some(None);
-    }
-    WaveSession::named(windows::core::w!("Local\\BatteryHub.Eweadn.1026"), 2000).map(Some)
+    let name = match hw {
+        HW => windows::core::w!("Local\\BatteryHub.Eweadn.1026"),
+        crate::drivers::openmouse::waizowl::HW => windows::core::w!("Local\\BatteryHub.Waizowl.0728"),
+        _ => return Some(None),
+    };
+    WaveSession::named(name, 2000).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

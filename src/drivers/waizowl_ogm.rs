@@ -16,12 +16,16 @@
 //! collection: in a USBPcap capture from its owner it replied `41 00 8C 01 00 00 49` (73 %) and
 //! `41 00 8C 01 00 01 49` once the mouse was put on external power.
 //!
+//! The settings of the OGM PRO V2 (DPI, polling rate and the rest) are in `openmouse::waizowl`; the
+//! same receiver reply that names the model there says whether the mouse is awake.
+//!
 //! Byte 5 is 0 on the receiver and 1 on the cable; it is taken as the charging flag (seen on the
 //! cable only, not separated yet from "charged": the mouse read 100 on the cable). The receiver
 //! answers from its cache, so a sleeping mouse still gives its last level; the card dims it after
 //! `grace_sec`.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::{HidColl, HidDev};
+use crate::drivers::openmouse::{RealHidIo, bytech, waizowl};
+use crate::hid::HidDev;
 use crate::util::Deadline;
 
 /// One way a mouse shows up: ids, battery command (its first byte also starts the reply) and the
@@ -59,8 +63,7 @@ pub fn decode(r: &[u8], cmd: &[u8; 4]) -> Option<(i32, bool)> {
     (1..=100).contains(&level).then_some((level, r[5] == 1))
 }
 
-fn read(c: &HidColl, cmd: &[u8; 4]) -> Option<(i32, bool)> {
-    let d = HidDev::open(c)?;
+fn read(d: &HidDev, cmd: &[u8; 4]) -> Option<(i32, bool)> {
     d.flush();
     for _ in 0..2 {
         if !d.write_timeout(&request(cmd), 150) {
@@ -92,10 +95,20 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 1800,
             ..Default::default()
         };
-        let s = match read(c, &m.cmd) {
+        // The page changes settings through a handle of its own: one exchange at a time.
+        let Some(_guard) = bytech::lock((m.vid, m.pid)) else { continue };
+        let dev = HidDev::open(c);
+        let mut s = match dev.as_ref().and_then(|d| read(d, &m.cmd)) {
             Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
             None => DeviceStatus { connected: false, ..base },
         };
+        if let Some(d) = dev.as_ref().filter(|_| s.connected && (m.vid, m.pid) == waizowl::HW) {
+            let io = RealHidIo(d);
+            if let Some(link) = waizowl::link(&io) {
+                s.asleep = !link.awake;
+                waizowl::attach(&mut s, c, &io, link);
+            }
+        }
         ctx.add(s, m.vid, m.pid);
     }
 }

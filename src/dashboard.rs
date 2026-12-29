@@ -381,6 +381,7 @@ const ID_HELP_SYNC: u32 = 11_106;
 const ID_HELP_RIPPLE: u32 = 11_107;
 const ID_HELP_ANGLE: u32 = 11_108;
 const ID_HELP_MODE: u32 = 11_109;
+const ID_HELP_THREE_MODES: u32 = 11_110;
 /// An open list: what lies around it, and + row.
 const ID_CHOICE_SHIELD: u32 = 11_900;
 const ID_CHOICE: u32 = 12_000;
@@ -3430,7 +3431,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let cursor = match h {
                         Some(id) if (ID_DPI_VALUE..ID_DPI_REMOVE).contains(&id) => IDC_IBEAM,
                         Some(ID_PREFS_SHIELD | ID_PREFS_BODY | ID_CHOICE_SHIELD) => IDC_ARROW,
-                        Some(ID_HELP_CUTOFF..=ID_HELP_MODE) => IDC_HELP,
+                        Some(ID_HELP_CUTOFF..=ID_HELP_THREE_MODES) => IDC_HELP,
                         Some(id) if !is_chart(Some(id)) && !(ID_SESSION_ROW..ID_PREFS_SHIELD).contains(&id) => IDC_HAND,
                         _ => IDC_ARROW,
                     };
@@ -3620,7 +3621,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         with(|d| d.tour_finish(false));
                     }
                     Some(ID_SLEEP_NEVER) => { with(|d| d.toggle_never()); }
-                    Some(ID_HELP_CUTOFF..=ID_HELP_MODE) => {}
+                    Some(ID_HELP_CUTOFF..=ID_HELP_THREE_MODES) => {}
                     Some(ID_MINIMIZE) => {
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
                     }
@@ -4269,6 +4270,10 @@ fn finish_mouse_setting_request(setting: MouseSetting, ticket: u32, reading: Mou
                     d.lift_off.confirmed = None;
                     Some(LiftOffMode::Separate)
                 };
+            }
+            // A high rate can change the work mode shown below it.
+            if is_write && setting == MouseSetting::PollingRate && d.explained() {
+                d.sync_tuning(true);
             }
             d.invalidate();
         }
