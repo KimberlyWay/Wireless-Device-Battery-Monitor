@@ -17,7 +17,7 @@
 //! `41 00 8C 01 00 01 49` once the mouse was put on external power.
 //!
 //! The settings of the OGM PRO V2 (DPI, polling rate and the rest) are in `openmouse::waizowl`; the
-//! same receiver reply that names the model there says whether the mouse is awake.
+//! receiver's reply that names the model there also says whether the mouse is awake.
 //!
 //! Byte 5 is 0 on the receiver and 1 on the cable; it is taken as the charging flag (seen on the
 //! cable only, not separated yet from "charged": the mouse read 100 on the cable). The receiver
@@ -102,9 +102,9 @@ pub fn poll(ctx: &mut PollContext) {
             Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
             None => DeviceStatus { connected: false, ..base },
         };
-        if let Some(d) = dev.as_ref().filter(|_| s.connected && (m.vid, m.pid) == waizowl::HW) {
+        if let Some(d) = dev.as_ref().filter(|_| s.connected) {
             let io = RealHidIo(d);
-            if let Some(link) = waizowl::link(&io) {
+            if let Some(link) = waizowl::link(&io, (m.vid, m.pid)) {
                 s.asleep = !link.awake;
                 waizowl::attach(&mut s, c, &io, link);
             }

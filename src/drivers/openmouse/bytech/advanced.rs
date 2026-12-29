@@ -1,5 +1,5 @@
 use super::*;
-use crate::drivers::via_dongle::WaveSession;
+use crate::drivers::{openmouse::waizowl, via_dongle::WaveSession};
 
 pub const HW: (u16, u16) = (0x372e, 0x1026);
 
@@ -7,7 +7,7 @@ pub const HW: (u16, u16) = (0x372e, 0x1026);
 pub(crate) fn lock(hw: (u16, u16)) -> Option<Option<WaveSession>> {
     let name = match hw {
         HW => windows::core::w!("Local\\BatteryHub.Eweadn.1026"),
-        crate::drivers::openmouse::waizowl::HW => windows::core::w!("Local\\BatteryHub.Waizowl.0728"),
+        waizowl::RECEIVER | waizowl::CABLE => windows::core::w!("Local\\BatteryHub.Waizowl.OGM"),
         _ => return Some(None),
     };
     WaveSession::named(name, 2000).map(Some)

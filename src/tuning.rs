@@ -21,7 +21,8 @@ const RETRY: u32 = 89;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mouse {
     S9,
-    Ogm,
+    /// On its receiver or its cable.
+    Ogm((u16, u16)),
 }
 
 impl Mouse {
@@ -29,7 +30,7 @@ impl Mouse {
         let family = s.mouse.as_ref()?.family.as_str();
         match s.hw? {
             s9::HW if family == "bytech" => Some(Self::S9),
-            waizowl::HW if family == waizowl::FAMILY => Some(Self::Ogm),
+            hw if family == waizowl::FAMILY => Some(Self::Ogm(hw)),
             _ => None,
         }
     }
@@ -37,14 +38,14 @@ impl Mouse {
     fn modes(self) -> &'static [s9::WorkMode] {
         match self {
             Self::S9 => &s9::WorkMode::ALL,
-            Self::Ogm => &waizowl::MODES,
+            Self::Ogm(_) => &waizowl::MODES,
         }
     }
 
     fn debounce_max(self) -> u8 {
         match self {
             Self::S9 => 60,
-            Self::Ogm => waizowl::DEBOUNCE_MAX,
+            Self::Ogm(_) => waizowl::DEBOUNCE_MAX,
         }
     }
 }
@@ -70,7 +71,7 @@ impl Request {
     fn run(self) -> Option<Snapshot> {
         match self {
             Self::Mouse(Mouse::S9, e) => s9::configure(e).map(Snapshot::Mouse),
-            Self::Mouse(Mouse::Ogm, e) => waizowl::configure(e).map(Snapshot::Mouse),
+            Self::Mouse(Mouse::Ogm(hw), e) => waizowl::configure(hw, e).map(Snapshot::Mouse),
             Self::Keyboard(e) => g75::configure(e).map(Snapshot::Keyboard),
         }
     }
@@ -456,7 +457,7 @@ mod tests {
     fn the_ogm_has_three_modes_and_its_own_debounce_range() {
         let ogm = DeviceStatus {
             key: "waizowl_ogm:1915:0728".into(),
-            hw: Some(waizowl::HW),
+            hw: Some(waizowl::RECEIVER),
             mouse: Some(MouseCaps { family: waizowl::FAMILY.into(), ..Default::default() }),
             ..mouse()
         };
