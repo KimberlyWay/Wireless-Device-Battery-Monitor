@@ -22,12 +22,32 @@
 //! Byte 5 is 0 on the receiver and 1 on the cable; it is taken as the charging flag (seen on the
 //! cable only, not separated yet from "charged": the mouse read 100 on the cable).
 //!
+//! The mouse sends the same reply by itself when one of its buttons changes the DPI level (byte 8, its
+//! place) or the polling rate (byte 9, as in the settings). [`listen`] waits for that and writes nothing.
+//!
 //! While the mouse sleeps the receiver gives no level at all, but still says that it sleeps (seen
 //! on an OGM PRO V2). So it is asked that first, and a sleeping mouse keeps its last level.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::drivers::openmouse::{RealHidIo, bytech, waizowl};
-use crate::hid::HidDev;
-use crate::util::Deadline;
+use crate::hid::{HidColl, HidDev};
+use crate::util::{Deadline, sleep_ms};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const LISTEN_MS: u32 = 2000;
+const LISTEN_FAILS: u32 = 10;
+/// A listener ends when its mouse was in no read for this long.
+const LISTEN_STALE: Duration = Duration::from_secs(900);
+
+type Notify = Box<dyn Fn((u16, u16)) + Send + Sync>;
+static CHANGED: Mutex<Option<Notify>> = Mutex::new(None);
+/// Collections with a listener, and when their mouse was last read.
+static LISTENERS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// Registers what to call, with the ids of its connection, when a mouse was changed with its own buttons.
+pub fn on_change(f: impl Fn((u16, u16)) + Send + Sync + 'static) {
+    *CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
 
 /// One way a mouse shows up: ids, battery command (its first byte also starts the reply) and the
 /// name and connection on the card.
@@ -62,6 +82,58 @@ pub fn decode(r: &[u8], cmd: &[u8; 4]) -> Option<(i32, bool)> {
     }
     let level = i32::from(r[6]);
     (1..=100).contains(&level).then_some((level, r[5] == 1))
+}
+
+/// Place of the active DPI level and the polling rate, as they stand in the reply with the level.
+fn chosen(r: &[u8], cmd: &[u8; 4]) -> Option<[u8; 2]> {
+    decode(r, cmd).filter(|_| waizowl::intact(r)).map(|_| [r[8], r[9]])
+}
+
+/// Whether this report tells of a change. The first one may do so as well: what was before is not known.
+fn is_news(last: &mut Option<[u8; 2]>, r: &[u8], cmd: &[u8; 4]) -> bool {
+    chosen(r, cmd).is_some_and(|now| last.replace(now) != Some(now))
+}
+
+fn listen(c: &HidColl, cmd: [u8; 4]) {
+    let wanted = || LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(path, seen)| *path == c.path && seen.elapsed() < LISTEN_STALE);
+    if let Some(d) = HidDev::open_read_only(c) {
+        let (mut fails, mut last) = (0, None);
+        while fails < LISTEN_FAILS && wanted() {
+            let started = Instant::now();
+            match d.read(LISTEN_MS) {
+                Some(r) => {
+                    fails = 0;
+                    if is_news(&mut last, &r, &cmd)
+                        && let Some(f) = CHANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                    {
+                        f((c.vid, c.pid));
+                    }
+                }
+                None if started.elapsed() < Duration::from_millis(u64::from(LISTEN_MS) / 2) => {
+                    fails += 1;
+                    sleep_ms(500);
+                }
+                None => fails = 0,
+            }
+        }
+    }
+    LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(path, _)| *path != c.path);
+}
+
+/// Listens to this mouse from now on, in the program that asked to be told ([`on_change`]).
+fn keep_listening(c: &HidColl, cmd: [u8; 4]) {
+    if CHANGED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    let mut all = LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, seen)) = all.iter_mut().find(|(path, _)| *path == c.path) {
+        *seen = Instant::now();
+        return;
+    }
+    let own = c.clone();
+    if std::thread::Builder::new().name("waizowl listener".into()).stack_size(64 * 1024).spawn(move || listen(&own, cmd)).is_ok() {
+        all.push((c.path.clone(), Instant::now()));
+    }
 }
 
 fn read(d: &HidDev, cmd: &[u8; 4]) -> Option<(i32, bool)> {
@@ -118,6 +190,9 @@ pub fn poll(ctx: &mut PollContext) {
         let mut s = status(base, level, asleep);
         if let (Some(d), Some(link)) = (dev.as_ref().filter(|_| s.connected), link) {
             waizowl::attach(&mut s, c, &RealHidIo(d), link);
+            if link.known {
+                keep_listening(c, m.cmd);
+            }
         }
         ctx.add(s, m.vid, m.pid);
     }
@@ -136,6 +211,28 @@ mod tests {
         assert_eq!((sum + u32::from(r[64])) % 256, 0xA1);
         // Measured on the mouse: 41 00 81 01 -> checksum 0xDE.
         assert_eq!(r[64], 0xDE);
+    }
+
+    #[test]
+    fn the_buttons_of_the_mouse_are_heard() {
+        let frame = |hex: &str| request(&hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<_>>())[1..].to_vec();
+        // Heard on the mouse, nothing was asked: its rate button to 500 and 1000 Hz, its DPI button to
+        // the second level.
+        let mut last = None;
+        let mut news = |hex: &str| is_news(&mut last, &frame(hex), &MODES[0].cmd);
+        assert!(news("41 00 8C 01 00 00 59 00 00 02 06"));
+        assert!(news("41 00 8C 01 00 00 59 00 00 03 06"));
+        assert!(news("41 00 8C 01 00 00 59 00 01 03 06"));
+        // The reply to our own read, also with another level; the receiver's status; the settings.
+        assert!(!news("41 00 8C 01 00 00 59 00 01 03 06"));
+        assert!(!news("41 00 8C 01 00 00 58 00 01 03 06"));
+        assert!(!news("01 00 8C 01 0A 15 19 28 07 06 01 F3 07"));
+        assert!(!news("44 00 A5 01 60 03 07 01 90 01 90 01 20 03 20 03"));
+        assert_eq!(last, Some([1, 3]));
+        let mut torn = frame("41 00 8C 01 00 00 59 00 02 03 06");
+        torn[20] = 1;
+        assert!(!is_news(&mut last, &torn, &MODES[0].cmd), "its checksum is wrong");
+        assert_eq!(chosen(&frame("01 00 8C 01 00 01 64 00 00 03 03"), &MODES[1].cmd), Some([0, 3]));
     }
 
     #[test]

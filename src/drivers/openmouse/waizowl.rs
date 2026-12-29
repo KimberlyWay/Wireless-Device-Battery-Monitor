@@ -45,8 +45,9 @@ const SAVE: u8 = 0x0A;
 
 const PLACES: usize = 5;
 const DPI: (u16, u16, u16) = (100, 30_000, 50);
-/// (Hz, byte 5). 250 Hz is left out as in Owlnest. The first three also on the cable.
-const RATES: [(u16, u8); 6] = [(125, 0), (500, 2), (1000, 3), (2000, 4), (4000, 5), (8000, 6)];
+/// (Hz, byte 5). Owlnest leaves 250 Hz out, but the button of the mouse stops there too. The first four
+/// also on the cable.
+const RATES: [(u16, u8); 7] = [(125, 0), (250, 1), (500, 2), (1000, 3), (2000, 4), (4000, 5), (8000, 6)];
 /// (level of the Mouse tab, mm)
 const LIFT_OFF: [(u16, u8); 2] = [(1, 1), (3, 2)];
 /// 1 to 15 minutes, as in Owlnest.
@@ -80,7 +81,7 @@ impl Way {
     }
 
     fn rates(self) -> &'static [(u16, u8)] {
-        if self == Self::Receiver { &RATES } else { &RATES[..3] }
+        if self == Self::Receiver { &RATES } else { &RATES[..4] }
     }
 }
 
@@ -93,7 +94,7 @@ pub(crate) struct Link {
     pub known: bool,
 }
 
-fn intact(r: &[u8]) -> bool {
+pub(crate) fn intact(r: &[u8]) -> bool {
     r.len() == 64 && r[..] == request(&r[..63])[1..]
 }
 
@@ -281,7 +282,9 @@ pub(crate) fn attach(status: &mut DeviceStatus, coll: &HidColl, io: &dyn HidIo, 
         return;
     }
     status.name = MODEL_NAME.into();
-    status.dpi = if link.awake { read(io, link.way).and_then(|b| b.dpi()) } else { None };
+    let block = if link.awake { read(io, link.way) } else { None };
+    status.dpi = block.as_ref().and_then(Block::dpi);
+    status.polling_rate = block.as_ref().and_then(Block::rate);
     status.mouse = Some(capabilities(link.way, status.dpi.is_some()));
     super::remember_session(&status.key, FAMILY, coll);
 }
@@ -463,6 +466,7 @@ mod tests {
         assert_eq!(l, Link { way: Way::Receiver, awake: true, known: true });
         attach(&mut status, &receiver(), &io, l);
         assert_eq!(status.dpi, Some(DpiState { active: 0, stages: vec![(1, 800)] }));
+        assert_eq!(status.polling_rate, Some(2000));
         assert_eq!(status.name, "WAIZOWL OGM PRO V2");
         let c = receiver();
         assert_eq!(DRIVER.polling_rate(&c, &io, None), Some(2000));
@@ -498,7 +502,7 @@ mod tests {
         // Not offered by the mouse.
         assert_eq!(DRIVER.lift_off(&c, &io, Some(2)), None);
         assert_eq!(DRIVER.auto_sleep(&c, &io, Some(0)), None);
-        assert_eq!(DRIVER.polling_rate(&c, &io, Some(250)), None);
+        assert_eq!(DRIVER.polling_rate(&c, &io, Some(300)), None);
         assert_eq!(tune(&io, RECEIVER, Some(Edit::Debounce(DEBOUNCE_MAX + 1))), None);
         assert_eq!(state.borrow().saved, 4);
     }
@@ -600,7 +604,7 @@ mod tests {
         let sent = io.sent_writes.borrow().len();
         let mut status = DeviceStatus { kind: DeviceKind::Mouse, connected: true, asleep: true, hw: Some(RECEIVER), ..Default::default() };
         attach(&mut status, &receiver(), &io, l);
-        assert!(status.dpi.is_none() && !status.mouse.unwrap().dpi_writable);
+        assert!(status.dpi.is_none() && status.polling_rate.is_none() && !status.mouse.unwrap().dpi_writable);
         assert_eq!(io.sent_writes.borrow().len(), sent);
     }
 
@@ -611,7 +615,7 @@ mod tests {
         let mut status = DeviceStatus { kind: DeviceKind::Mouse, connected: true, hw: Some(CABLE), ..Default::default() };
         attach(&mut status, &c, &io, link(&io, CABLE).unwrap());
         let caps = status.mouse.unwrap();
-        assert_eq!((caps.connection.as_str(), &caps.polling_rates[..]), ("USB cable", &[125, 500, 1000][..]));
+        assert_eq!((caps.connection.as_str(), &caps.polling_rates[..]), ("USB cable", &[125, 250, 500, 1000][..]));
         assert_eq!(status.dpi.unwrap().value(), Some(800));
         assert_eq!(DRIVER.polling_rate(&c, &io, None), Some(1000));
         assert_eq!(DRIVER.polling_rate(&c, &io, Some(500)), Some(500));

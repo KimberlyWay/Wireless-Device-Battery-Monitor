@@ -109,6 +109,8 @@ const WM_MOUSE_SETTING_DONE: u32 = WM_APP + 36;
 /// A background listener received the first reading or a level/charging change.
 const WM_RAPOO_PUSH: u32 = WM_APP + 35;
 const WM_OPEN_QUEUED_MENU: u32 = WM_APP + 46;
+/// A mouse was changed with its own buttons (vid and pid in WPARAM): read it now.
+const WM_MOUSE_CHANGED: u32 = WM_APP + 47;
 
 thread_local! {
     /// The dashboard whose action is running: it owns the dialogs that action opens, so they show
@@ -962,6 +964,8 @@ struct App {
     poll_skipped: bool,
     /// Receivers / cables (vid, pid) whose device reported "off" in the last read.
     offline_hw: HashSet<(u16, u16)>,
+    /// Mice changed with their own buttons since their last read.
+    changed_hw: HashSet<(u16, u16)>,
     /// An identified HS5 dongle can be shown before the headset's first battery report.
     offline_hs5: Option<DeviceStatus>,
     /// Light taskbar theme and the optional extra gap (TaskbarOffset), read once and again only
@@ -8997,7 +9001,8 @@ impl App {
         let battery_check = regular && refresh_on_change();
         // MCHOSE mice keep using their receiver on a charging dock. Ask for status here too,
         // instead of waiting for the full battery refresh interval (one minute by default).
-        let ids = if battery_check { self.quick_hardware() } else { HashSet::new() };
+        let mut ids = if battery_check { self.quick_hardware() } else { HashSet::new() };
+        ids.extend(self.changed_hw.drain());
         // AirPods only broadcast their state: listen for a moment so a bud taken out of the case
         // (or put back) shows within seconds.
         let airpods = battery_check && self.devices.keys().any(|k| k.starts_with("airpods:"));
@@ -9171,6 +9176,14 @@ impl App {
         if std::mem::take(&mut self.pending_change) {
             self.devchange = true;
             self.start_poll();
+        }
+    }
+
+    /// During another read or a game it waits for the next quick read.
+    fn on_mouse_changed(&mut self, hw: HardwareId, paused: bool) {
+        self.changed_hw.insert(hw);
+        if !self.game_pause(paused) {
+            self.start_quick();
         }
     }
 
@@ -15657,6 +15670,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 LRESULT(0)
             }
+            WM_MOUSE_CHANGED => {
+                with_app(|a| a.on_mouse_changed(((wp.0 >> 16) as u16, wp.0 as u16), paused_for_game()));
+                LRESULT(0)
+            }
             WM_FOREGROUND => {
                 float::front_changed();
                 with_app(|a| {
@@ -16107,6 +16124,10 @@ fn main() {
             let push_hwnd = main.0 as isize;
             batteryhub::drivers::rapoo::on_push(move || {
                 let _ = PostMessageW(Some(HWND(push_hwnd as *mut c_void)), WM_RAPOO_PUSH, WPARAM(0), LPARAM(0));
+            });
+            batteryhub::drivers::waizowl_ogm::on_change(move |(vid, pid)| {
+                let hw = usize::from(vid) << 16 | usize::from(pid);
+                let _ = PostMessageW(Some(HWND(push_hwnd as *mut c_void)), WM_MOUSE_CHANGED, WPARAM(hw), LPARAM(0));
             });
             // BH_FORCE_FALLBACK (diagnostics): start with notification-area icons. Otherwise the
             // fallback is decided by tick() after FALLBACK_AFTER_TICKS, so a taskbar that is not
@@ -18212,6 +18233,19 @@ mod tests {
         app.merge(vec![initial]);
         let tracked = app.devices.get(key).unwrap();
         assert_eq!((tracked.status.percent, tracked.status.awaiting_report, tracked.status.measured_at), (84, false, Some(120)));
+    }
+
+    #[test]
+    fn a_mouse_changed_with_its_buttons_is_read_after_the_read_under_way() {
+        let hw = (0x1915, 0x0728);
+        let mut app = App { polling: true, ..Default::default() };
+        app.on_mouse_changed(hw, false);
+        app.on_mouse_changed(hw, false);
+        assert_eq!(app.changed_hw.iter().collect::<Vec<_>>(), [&hw]);
+        // Nothing is read during a game.
+        let mut app = App::default();
+        app.on_mouse_changed(hw, true);
+        assert!(!app.polling && app.poll_skipped && app.changed_hw.contains(&hw));
     }
 
     #[test]
